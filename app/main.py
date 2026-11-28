@@ -44,30 +44,39 @@ app = FastAPI(
     version="1.0.0",
     openapi_tags=[
         {"name": "系统", "description": "健康检查与接口导航"},
-        {"name": "图稿", "description": "提交/查询图稿：≤14 条刀线，每件含外廓线与镂空线"},
+        {"name": "图稿", "description": "提交/查询图稿：≤200 条刀线，每件含外廓线与镂空线"},
         {"name": "实切进度", "description": "上报线号 + 收刀端，SQLite 持久化，同线重报刀尖不变"},
-        {"name": "续切刀路", "description": "最少额外起刀的续切顺序与刀线方向；受阻时停发刀路"},
-        {"name": "演示场景", "description": "/docs 一键演示共边续切与误切受阻"},
+        {"name": "续切刀路", "description": "最少额外起刀的续切顺序与刀线方向；闭锁或工序限制超限时停发"},
+        {"name": "演示场景", "description": "/docs 一键演示共边续切、误切受阻与大稿先镂空后领刀路"},
     ],
     description=(
         "一张纸上切多件纸样，相邻两件的**共边只切一次**。\n\n"
         "## 核心规则\n"
-        "1. 图稿最多 **14 条刀线**，每条刀线有两个端点编号；每件纸样列出"
+        "1. 图稿最多 **200 条刀线**，每条刀线有两个端点编号；每件纸样列出"
         " **外廓线** 与 **镂空线**。\n"
         "2. 每件必须**先切完镂空线，再让外廓全部切完**；外廓一切完该件即脱落。\n"
         "3. 操作员每切完一条刀线，用 `POST /api/reports` 上报 **线号 + 收刀端**，"
         "SQLite 保存实切进度与刀尖位置。\n"
         "4. 同一条线重报时按幂等处理：记录留痕，但**刀尖位置不变**。\n"
-        "5. `GET /api/plan` 给出**额外起刀次数最少**的续切顺序与每条线的方向"
-        "（起刀端 → 收刀端）。刀尖恰好是下一条线起点时可接切，不计起刀；"
-        "尚未动刀时首刀计一次起刀。\n"
+        "5. `GET /api/plan` 给出**全稿额外起刀次数最少**的续切顺序与每条线的方向"
+        "（起刀端 → 收刀端），计入当前/指定刀尖，每条未切线只走一次。"
+        "刀尖恰好是下一条线起点时可接切，不计起刀；尚未动刀时首刀计一次起刀。\n"
         "6. 若某件外廓已切完（脱落）但镂空未切完，**实切记录全部保留**，"
-        "查询会指出受阻纸样并停发刀路（`steps` 为空）。\n\n"
+        "查询会指出受阻纸样并停发刀路（`steps` 为空）——闭锁优先于其他判断。\n\n"
+        "## 大稿求解策略\n"
+        "- 没有纸样同时留下待切外廓线与镂空线时，用**线性欧拉迹**构造，"
+        "时间与工作内存随剩余线数线性增长，200 条刀线毫秒级完成；\n"
+        "- 若仍有纸样同时待切外廓与镂空：剩余 **≤ 14 条**照常用子集 DP **精确求解**；"
+        "剩余 **> 14 条**则 `status=constraint_exceeds_limit`、列出这些纸样并"
+        "**暂停发刀路**（`paused=true`）。\n"
+        "- 先切完这些镂空（工序限制解除）后，即使还剩 15 条或更多，也会**自动恢复"
+        "发刀路**；上报照常入库，回执中的 `plan` 始终按更新后的进度规划。\n\n"
         "## 在 /docs 快速演示\n"
         "- 共边续切：依次调用 `POST /api/demo/shared-edge`（或 GET 同名路径），"
         "查看返回的最优续切刀路；\n"
-        "- 误切受阻：调用 `POST /api/demo/miscut`，查看脱落但镂空未完成的甲件与"
-        "停发的刀路；\n"
+        "- 误切受阻：调用 `POST /api/demo/miscut`；\n"
+        "- **大稿先切镂空再领刀路**：调用 `POST /api/demo/large-holes-first`"
+        "（20 件 / 69 条刀线：先暂停发刀路 → 切完 20 条镂空 → 恢复发刀路）；\n"
         "- 可在 `POST /api/reports` 的 **Request body examples** 中选择"
         "「正常上报 / 同线重报 / 误切最后一刀」亲手重放。\n\n"
         "另有可视化演示页 [`/demo`](/demo)。"
@@ -116,6 +125,7 @@ def root():
             "reset": "POST /api/reset",
             "demo_shared_edge": "POST|GET /api/demo/shared-edge",
             "demo_miscut": "POST|GET /api/demo/miscut",
+            "demo_large_holes_first": "POST|GET /api/demo/large-holes-first",
         },
         "aliases": [
             "/artwork", "/artworks", "/report", "/reports", "/cut",
@@ -172,6 +182,15 @@ _DEMO_HTML = """<!doctype html>
     <button class="secondary" onclick="callApi('POST','/api/reset',{},'miscut-out')">重置实切进度</button>
   </section>
   <section class="card full">
+    <h2>③ 大稿先切镂空再领刀路 <span class="pill ok">20 件 / 69 条刀线</span></h2>
+    <p class="muted">4×5 共边网格，每件一条独立镂空。剩余 69 条 &gt; 14 且每件都同时待切
+    外廓与镂空，因此先<b>暂停发刀路</b>并列出 20 件；脚本逐条切完 20 条镂空后，
+    工序限制解除，即使还剩 49 条也<b>恢复发刀路</b>，按线性欧拉迹给出最优起刀次数。</p>
+    <button onclick="runDemo('large-holes-first', this, 'large')">运行大稿演示</button>
+    <button class="secondary" onclick="callApi('GET','/api/plan?artwork_id=large-grid',null,'out')">仅查询大稿 /api/plan</button>
+    <button class="secondary" onclick="callApi('POST','/api/demo/reset-large',{},'out')">重置大稿进度</button>
+  </section>
+  <section class="card full">
     <h2>刀路步骤（最近一次 /api/plan 可视化）</h2>
     <div id="steps"><span class="muted">尚未查询。</span></div>
   </section>
@@ -192,15 +211,34 @@ async function callApi(method, path, body, outId){
   if(path.includes('plan') || j.plan) renderSteps(j.plan||j);
   return j;
 }
-async function runDemo(name, btn){
+async function runDemo(name, btn, kind){
   btn.disabled=true;
   try{
     const r=await fetch('/api/demo/'+name,{method:'POST'});
     const j=await r.json();
     document.getElementById('out').textContent=
       'POST /api/demo/'+name+'  →  HTTP '+r.status+'\\n\\n'+JSON.stringify(j,null,2);
-    renderSteps(j.plan);
+    if(kind==='large'){
+      renderLarge(j);
+    } else {
+      renderSteps(j.plan);
+    }
   }finally{btn.disabled=false;}
+}
+function renderLarge(j){
+  const box=document.getElementById('steps');
+  const b=j.before_holes||{}, a=j.after_holes||{}, logs=j.operator_log||[];
+  let html='<p>大稿：<b>'+esc(j.line_count)+'</b> 条刀线 / <b>'+esc(j.piece_count)+'</b> 件纸样</p>';
+  html+='<table><tr><th>阶段</th><th>status</th><th>剩余线数</th><th>工序限制纸样</th><th>是否发刀路</th><th>额外起刀</th><th>算法</th></tr>';
+  html+='<tr><td>切镂空前</td><td><b>'+esc(b.status)+'</b></td><td>'+esc(b.remaining_lines)+
+    '</td><td>'+esc(b.constraint_piece_count)+' 件</td><td>'+(b.toolpath_issued?'✅ 发':'⛔ 停发')+
+    '</td><td>'+esc(b.extra_starts??'—')+'</td><td>'+esc(b.algorithm||'—')+'</td></tr>';
+  html+='<tr><td>切完 20 条镂空后</td><td><b>'+esc(a.status)+'</b></td><td>'+esc(a.remaining_lines)+
+    '</td><td>0 件</td><td>'+(a.toolpath_issued?'✅ 发':'⛔ 停发')+
+    '</td><td><b>'+esc(a.extra_starts)+'</b></td><td>'+esc(a.algorithm||'—')+'</td></tr></table>';
+  html+='<p class="muted">上报回执中 plan 状态变化：'
+    + logs.map(x=>esc(x.line_id)+'→'+esc(x.plan_status)).join('，') + '</p>';
+  box.innerHTML=html;
 }
 function renderSteps(p){
   const box=document.getElementById('steps');
@@ -210,8 +248,15 @@ function renderSteps(p){
       '；刀路已停发（steps 为空）。</p>';
     return;
   }
+  if(p.status==='constraint_exceeds_limit'){
+    box.innerHTML='<p class="pill bad">工序限制超上限：'+esc((p.constraint_pieces||[]).length)+
+      ' 件纸样同时待切外廓与镂空（剩余 '+esc(p.remaining_lines)+' 条 &gt; 14）；已暂停发刀路。'+
+      '先切完这些镂空后可恢复。</p>';
+    return;
+  }
   if(p.status==='complete'){box.innerHTML='<span class="pill ok">全部刀线已切完。</span>';return;}
-  let html='<p>额外起刀次数：<b>'+p.extra_starts+'</b>　当前刀尖：<b>'+esc(p.current_tip??'（未动刀）')+'</b></p>';
+  let html='<p>额外起刀次数：<b>'+p.extra_starts+'</b>　当前刀尖：<b>'+esc(p.current_tip??'（未动刀）')+
+    '</b>　算法：'+esc(p.algorithm||'')+'　剩余：'+esc(p.remaining_lines)+' 条</p>';
   html+='<table><tr><th>顺序</th><th>线号</th><th>起刀端</th><th>收刀端</th><th>方向</th><th>本步是否需要起刀</th></tr>';
   (p.steps||[]).forEach(s=>{
     html+='<tr><td>'+s.order+'</td><td><b>'+esc(s.line_id)+'</b></td><td>'+esc(s.start)+

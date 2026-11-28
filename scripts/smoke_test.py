@@ -91,10 +91,44 @@ def main() -> None:
     s, p2 = call("GET", "/api/plan")
     check("再次查询仍受阻且无刀路", p2["blocked"] is True and p2["steps"] == [])
 
-    # ---- 14 条上限 ----
-    body = {"lines": [{"id": i, "endpoints": [2 * i - 1, 2 * i]} for i in range(1, 16)]}
+    # ---- 200 条上限 ----
+    body = {"lines": [{"id": i, "endpoints": [2 * i - 1, 2 * i]} for i in range(1, 202)]}
     s, e = call("POST", "/api/artworks", body, allow_fail=True)
-    check("15 条刀线被拒 (422)", s == 422 and "14" in e["error"])
+    check("201 条刀线被拒 (422)", s == 422 and "200" in e["error"])
+
+    # ---- 大稿：先暂停、切镂空、再恢复发刀路 ----
+    s, d = call("GET", "/api/plan?artwork_id=large-grid")
+    check("大稿未切镂空时暂停发刀路",
+          s == 200 and d["status"] == "constraint_exceeds_limit"
+          and d["toolpath_issued"] is False and d["steps"] == [],
+          f"status={d.get('status')} steps={len(d.get('steps') or [])}")
+    check("大稿列出 20 件工序限制纸样",
+          len(d["constraint_pieces"]) == 20, str(len(d["constraint_pieces"])))
+
+    s, demo = call("POST", "/api/demo/large-holes-first")
+    a = demo["after_holes"]
+    check("大稿切完镂空后恢复发刀路",
+          s == 200 and a["status"] == "ok" and a["toolpath_issued"] is True,
+          str(a.get("status")))
+    check("恢复后剩余 49 条且线性求解",
+          a["remaining_lines"] == 49 and a["algorithm"] == "linear-euler-trails",
+          f"{a.get('remaining_lines')} / {a.get('algorithm')}")
+    check("大稿额外起刀 = 7", a["extra_starts"] == 7, str(a["extra_starts"]))
+    check("镂空上报均照常入库", demo["state"]["cut_count"] == 20,
+          str(demo["state"]["cut_count"]))
+    # 恢复后每条未切线只出现一次
+    ids = [x["line_id"] for x in demo["plan"]["steps"]]
+    check("恢复刀路每条未切线只走一次",
+          len(ids) == 49 and len(set(ids)) == 49, str(len(ids)))
+    tip = demo["plan"]["current_tip"]
+    cost = 0
+    for x in demo["plan"]["steps"]:
+        if tip is None or str(tip) != str(x["start"]):
+            cost += 1
+        tip = x["end"]
+    check("起刀次数与逐步方向自洽", cost == demo["plan"]["extra_starts"],
+          f"{cost} vs {demo['plan']['extra_starts']}")
+    call("POST", "/api/demo/reset-large", {})
 
     # ---- 无状态直算 ----
     s, p = call("POST", "/api/plan", {

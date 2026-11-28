@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any, Iterable
 
-MAX_LINES = 14
+MAX_LINES = 200
 
 
 class ArtworkError(ValueError):
@@ -94,7 +95,7 @@ class Artwork:
     raw: dict[str, Any] = field(default_factory=dict)
 
     # -- 索引 --
-    @property
+    @cached_property
     def line_by_key(self) -> dict[str, Line]:
         return {ln.key: ln for ln in self.lines}
 

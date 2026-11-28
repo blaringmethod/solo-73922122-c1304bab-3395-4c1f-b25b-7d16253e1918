@@ -11,6 +11,8 @@ from . import service
 from .artwork import ArtworkError
 from .seed import (
     DEFAULT_ARTWORK_ID,
+    LARGE_ARTWORK_ID,
+    run_large_constraint_demo,
     run_miscut_demo,
     run_shared_edge_demo,
 )
@@ -56,7 +58,7 @@ _ARTWORK_EXAMPLE = {
 }
 
 
-@router.post("/api/artworks", tags=["图稿"], summary="提交/替换图稿（最多 14 条刀线）")
+@router.post("/api/artworks", tags=["图稿"], summary="提交/替换图稿（最多 200 条刀线）")
 def create_artwork(
     payload: dict[str, Any] = Body(
         ...,
@@ -240,9 +242,27 @@ def demo_miscut_get():
     return run_miscut_demo()
 
 
+@router.post("/api/demo/large-holes-first", tags=["演示场景"],
+             summary="演示三：大稿（20 件 / 69 条）先切镂空再领刀路；切完镂空即恢复发刀路")
+def demo_large_post():
+    return run_large_constraint_demo()
+
+
+@router.get("/api/demo/large-holes-first", tags=["演示场景"],
+            summary="演示三（GET 版，浏览器/curl 可直接打开）")
+def demo_large_get():
+    return run_large_constraint_demo()
+
+
 @router.post("/api/demo/reset", tags=["演示场景"], summary="把默认演示稿恢复到全新未切状态")
 def demo_reset():
     return service.reset(DEFAULT_ARTWORK_ID)
+
+
+@router.post("/api/demo/reset-large", tags=["演示场景"],
+             summary="把大稿演示恢复到全新未切状态")
+def demo_reset_large():
+    return service.reset(LARGE_ARTWORK_ID)
 
 
 # --------------------------------------------------------------------------- #

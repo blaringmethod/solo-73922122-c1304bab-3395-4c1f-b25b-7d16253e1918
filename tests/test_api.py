@@ -22,13 +22,28 @@ def test_seed_artwork_present(client):
     assert "L2" in data["shared_lines"]
 
 
-def test_reject_more_than_14_lines(client):
+def test_reject_more_than_200_lines(client):
     body = {
-        "lines": [{"id": i, "endpoints": [2 * i - 1, 2 * i]} for i in range(1, 16)]
+        "lines": [{"id": i, "endpoints": [2 * i - 1, 2 * i]} for i in range(1, 202)]
     }
     r = client.post("/api/artworks", json=body)
     assert r.status_code == 422
-    assert "14" in r.json()["error"]
+    assert "200" in r.json()["error"]
+
+
+def test_accept_200_lines(client):
+    body = {
+        "lines": [
+            {"id": i, "endpoints": [2 * i - 1, 2 * i]} for i in range(1, 201)
+        ]
+    }
+    r = client.post("/api/artworks", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["artwork"]["line_count"] == 200
+    plan = client.get("/api/plan").json()
+    assert plan["status"] == "ok"
+    assert plan["extra_starts"] == 200
+    assert plan["algorithm"] == "linear-euler-trails"
 
 
 def test_create_and_get_artwork_with_alias_fields(client):
@@ -189,3 +204,80 @@ def test_persistence_between_requests(client):
     tip = conn.execute("SELECT tip_key FROM tip_state").fetchone()[0]
     conn.close()
     assert n == 1 and tip == "8"
+
+
+# --------------------------------------------------------------------------- #
+# 大稿：先切镂空再领刀路 / 工序限制解除后恢复
+# --------------------------------------------------------------------------- #
+
+def test_large_artwork_plan_paused_until_holes_cut(client):
+    r = client.get("/api/plan?artwork_id=large-grid")
+    assert r.status_code == 200
+    p = r.json()
+    assert p["status"] == "constraint_exceeds_limit"
+    assert p["paused"] is True
+    assert p["toolpath_issued"] is False
+    assert p["steps"] == []
+    assert p["remaining_lines"] == 69
+    assert len(p["constraint_pieces"]) == 20
+
+    # 逐条上报 20 条镂空：每次都照常入库，回执 plan 按当前进度更新
+    art = client.get("/api/artworks/large-grid").json()
+    for piece in art["pieces"]:
+        hole = piece["hole_lines"][0]
+        line = next(ln for ln in art["lines"] if ln["line_id"] == hole)
+        resp = client.post("/api/reports", json={
+            "artwork_id": "large-grid", "line_id": hole,
+            "retract_end": line["endpoints"][1],
+        })
+        assert resp.status_code == 200, resp.text
+
+    state = client.get("/api/state?artwork_id=large-grid").json()
+    assert state["cut_count"] == 20
+
+    # 工序限制解除：剩余 49 条 > 14 也恢复发刀路，线性求解
+    p2 = client.get("/api/plan?artwork_id=large-grid").json()
+    assert p2["status"] == "ok"
+    assert p2["toolpath_issued"] is True
+    assert p2["remaining_lines"] == 49
+    assert p2["algorithm"] == "linear-euler-trails"
+    ids = [s["line_id"] for s in p2["steps"]]
+    assert len(ids) == len(set(ids)) == 49
+    tip = p2["current_tip"]
+    cost = 0
+    for s in p2["steps"]:
+        if tip is None or str(tip) != str(s["start"]):
+            cost += 1
+        tip = s["end"]
+    assert cost == p2["extra_starts"]
+
+
+def test_large_demo_endpoint(client):
+    r = client.post("/api/demo/large-holes-first")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["before_holes"]["status"] == "constraint_exceeds_limit"
+    assert body["before_holes"]["toolpath_issued"] is False
+    assert body["after_holes"]["status"] == "ok"
+    assert body["after_holes"]["toolpath_issued"] is True
+    assert body["after_holes"]["remaining_lines"] == 49
+    assert body["after_holes"]["extra_starts"] == 7
+
+
+def test_latched_block_blocks_even_when_constraint_would_pause(client):
+    # 大稿先切完甲件外廓（外廓先于镂空）→ 触发闭锁；
+    # 此时即便“工序限制超上限”也会被闭锁优先级覆盖。
+    art = client.get("/api/artworks/large-grid").json()
+    outer = next(p for p in art["pieces"] if p["piece_id"] == "P00")["outer_lines"]
+    for lid in outer:
+        line = next(ln for ln in art["lines"] if ln["line_id"] == lid)
+        r = client.post("/api/reports", json={
+            "artwork_id": "large-grid", "line_id": lid,
+            "retract_end": line["endpoints"][1],
+        })
+        assert r.status_code == 200
+    p = client.get("/api/plan?artwork_id=large-grid").json()
+    assert p["blocked"] is True
+    assert p["status"] == "blocked"
+    assert p["steps"] == []
+    assert any(b["piece_id"] == "P00" for b in p["blocked_pieces"])

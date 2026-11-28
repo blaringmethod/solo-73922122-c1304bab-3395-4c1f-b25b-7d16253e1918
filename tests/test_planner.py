@@ -146,3 +146,191 @@ def test_tip_at_non_endpoint_forces_start():
     p = make_plan([{"id": "a", "endpoints": [1, 2]}], tip="99")
     assert p["extra_starts"] == 1
     assert p["steps"][0]["start_required"] is True
+
+
+# --------------------------------------------------------------------------- #
+# 大稿：无工序限制时线性求解；有工序限制且 >14 条时暂停
+# --------------------------------------------------------------------------- #
+
+def _grid_lines(rows=4, cols=5):
+    def vid(r, c):
+        return r * (cols + 1) + c + 1
+    return [{"id": f"H{r}_{c}", "endpoints": [vid(r, c), vid(r, c + 1)]}
+            for r in range(rows + 1) for c in range(cols)] + [
+           {"id": f"V{r}_{c}", "endpoints": [vid(r, c), vid(r + 1, c)]}
+           for r in range(rows) for c in range(cols + 1)]
+
+
+def test_200_line_linear_plan_is_o_n_and_optimal():
+    # 200 条首尾相连的线：应 0 次起刀，且算法标记为线性
+    lines = [{"id": i, "endpoints": [i, i + 1]} for i in range(1, 201)]
+    p = make_plan(lines, tip="1")
+    assert p["status"] == "ok"
+    assert p["extra_starts"] == 0
+    assert p["remaining_lines"] == 200
+    assert p["algorithm"] == "linear-euler-trails"
+    assert_cost_matches_flags(p)
+
+
+def test_even_cycle_can_start_at_tip_for_free():
+    # 闭合四边形：任一端点作刀尖都可 0 起刀
+    lines = [
+        {"id": 1, "endpoints": [1, 2]},
+        {"id": 2, "endpoints": [2, 3]},
+        {"id": 3, "endpoints": [3, 4]},
+        {"id": 4, "endpoints": [4, 1]},
+    ]
+    p = make_plan(lines, tip="3")
+    assert p["extra_starts"] == 0
+    assert p["steps"][0]["start"] == 3
+    assert_cost_matches_flags(p)
+
+
+def test_constraint_over_14_remaining_pauses_toolpath():
+    # 20 件网格纸样，每件 1 条镂空；69 条剩余 > 14 且有工序限制 → 暂停
+    lines = _grid_lines() + [
+        {"id": f"K{r}_{c}", "endpoints": [1000 + r * 5 + c, 2000 + r * 5 + c]}
+        for r in range(4) for c in range(5)
+    ]
+    pieces = [
+        {"id": f"P{r}{c}",
+         "outer_lines": [f"H{r}_{c}", f"H{r + 1}_{c}", f"V{r}_{c}", f"V{r}_{c + 1}"],
+         "hole_lines": [f"K{r}_{c}"]}
+        for r in range(4) for c in range(5)
+    ]
+    p = make_plan(lines, pieces)
+    assert p["status"] == "constraint_exceeds_limit"
+    assert p["paused"] is True
+    assert p["toolpath_issued"] is False
+    assert p["steps"] == []
+    assert p["extra_starts"] is None
+    assert len(p["constraint_pieces"]) == 20
+    assert {x["piece_id"] for x in p["constraint_pieces"]} == {
+        f"P{r}{c}" for r in range(4) for c in range(5)
+    }
+
+
+def test_constraint_relieved_recovers_linear_plan():
+    # 同一大稿：20 条镂空全部切完后，限制消失 → 恢复线性发刀路
+    lines = _grid_lines() + [
+        {"id": f"K{r}_{c}", "endpoints": [1000 + r * 5 + c, 2000 + r * 5 + c]}
+        for r in range(4) for c in range(5)
+    ]
+    pieces = [
+        {"id": f"P{r}{c}",
+         "outer_lines": [f"H{r}_{c}", f"H{r + 1}_{c}", f"V{r}_{c}", f"V{r}_{c + 1}"],
+         "hole_lines": [f"K{r}_{c}"]}
+        for r in range(4) for c in range(5)
+    ]
+    holes = {f"K{r}_{c}" for r in range(4) for c in range(5)}
+    art = parse_artwork({"lines": lines, "pieces": pieces}, artwork_id="t")
+    hole_keys = {art.resolve_line_key(h) for h in holes}
+    p = optimize_plan(art, hole_keys, "1")
+    assert p["status"] == "ok"
+    assert p["toolpath_issued"] is True
+    assert p["algorithm"] == "linear-euler-trails"
+    assert p["remaining_lines"] == 49
+    assert p["constraint_pieces"] == []
+    ids = [s["line_id"] for s in p["steps"]]
+    assert len(ids) == len(set(ids)) == 49
+    assert_cost_matches_flags(p)
+
+
+def test_constraint_at_most_14_still_exact():
+    # 剩余 15 条中含 1 件同时待切外廓+镂空 → 超过 14 暂停；
+    # 先切掉任意一条无关线降到 14 条 → 恢复精确求解
+    outer = [
+        {"id": "O1", "endpoints": [1, 2]},
+        {"id": "O2", "endpoints": [2, 3]},
+        {"id": "O3", "endpoints": [3, 4]},
+        {"id": "O4", "endpoints": [4, 1]},
+    ]
+    hole = [{"id": "H", "endpoints": [5, 6]}]
+    extra = [{"id": f"X{i}", "endpoints": [10 + i, 20 + i]} for i in range(10)]
+    pieces = [{"id": "P", "outer_lines": ["O1", "O2", "O3", "O4"],
+               "hole_lines": ["H"]}]
+    art = parse_artwork({"lines": outer + hole + extra, "pieces": pieces},
+                        artwork_id="t")
+    p15 = optimize_plan(art, set(), None)
+    assert p15["remaining_lines"] == 15
+    assert p15["status"] == "constraint_exceeds_limit"
+    assert p15["steps"] == []
+
+    p14 = optimize_plan(art, {"X0"}, None)
+    assert p14["remaining_lines"] == 14
+    assert p14["status"] == "ok"
+    assert p14["toolpath_issued"] is True
+    assert p14["algorithm"] == "exact-subset-dp"
+    assert_cost_matches_flags(p14)
+    # 镂空仍须先于外廓合龙
+    ids = [s["line_id"] for s in p14["steps"]]
+    assert ids.index("H") < max(ids.index(x) for x in ["O1", "O2", "O3", "O4"])
+
+
+def test_constraint_relieved_above_14_recovers_linear(monkeypatch):
+    # 16 条剩余、1 件同时待切外廓+镂空：>14 暂停；
+    # 切掉该件最后一条镂空（剩余降到 15 条）后限制解除，恢复线性发刀路。
+    outer = [
+        {"id": "O1", "endpoints": [1, 2]},
+        {"id": "O2", "endpoints": [2, 3]},
+        {"id": "O3", "endpoints": [3, 1]},
+    ]
+    hole = [{"id": "H", "endpoints": [5, 6]}]
+    extra = [{"id": f"X{i}", "endpoints": [100 + i, 200 + i]} for i in range(12)]
+    pieces = [{"id": "P", "outer_lines": ["O1", "O2", "O3"],
+               "hole_lines": ["H"]}]
+    art = parse_artwork({"lines": outer + hole + extra, "pieces": pieces},
+                        artwork_id="t")
+    p16 = optimize_plan(art, set(), None)
+    assert p16["remaining_lines"] == 16
+    assert p16["status"] == "constraint_exceeds_limit"
+    assert p16["steps"] == []
+
+    p15 = optimize_plan(art, {"H"}, None)  # 镂空已切，限制解除
+    assert p15["remaining_lines"] == 15
+    assert p15["status"] == "ok"
+    assert p15["toolpath_issued"] is True
+    assert p15["constraint_pieces"] == []
+    assert p15["algorithm"] == "linear-euler-trails"
+    assert p15["extra_starts"] == 13  # 12 条孤立直线 + 三角外廓 1 条欧拉回路
+    assert_cost_matches_flags(p15)
+
+
+def test_tip_override_changes_starts():
+    # 指定刀尖计入起刀次数：三角 O1-O2-O3 从端点 2 刀尖出发可 0 起刀
+    lines = [
+        {"id": "O1", "endpoints": [1, 2]},
+        {"id": "O2", "endpoints": [2, 3]},
+        {"id": "O3", "endpoints": [3, 1]},
+    ]
+    art = parse_artwork({"lines": lines, "pieces": []}, artwork_id="t")
+    p_none = optimize_plan(art, set(), None)
+    p_tip = optimize_plan(art, set(), "2")
+    assert p_none["extra_starts"] == 1
+    assert p_tip["extra_starts"] == 0
+    assert p_tip["steps"][0]["start"] == 2
+    assert p_tip["current_tip"] == 2
+
+
+def test_latched_blocker_has_priority_over_constraint_pause():
+    # 闭锁优先：即使剩余 >14 且暂停条件成立，闭锁仍应给出 blocked 状态
+    lines = _grid_lines() + [
+        {"id": f"K{r}_{c}", "endpoints": [1000 + r * 5 + c, 2000 + r * 5 + c]}
+        for r in range(4) for c in range(5)
+    ]
+    pieces = [
+        {"id": f"P{r}{c}",
+         "outer_lines": [f"H{r}_{c}", f"H{r + 1}_{c}", f"V{r}_{c}", f"V{r}_{c + 1}"],
+         "hole_lines": [f"K{r}_{c}"]}
+        for r in range(4) for c in range(5)
+    ]
+    art = parse_artwork({"lines": lines, "pieces": pieces}, artwork_id="t")
+    p = optimize_plan(
+        art, set(), None,
+        latched_blockers=[{"piece_key": "P00", "piece_id": "P00",
+                           "name": "第1行第1列", "missing_hole_lines": ["K0_0"]}],
+    )
+    assert p["blocked"] is True
+    assert p["status"] == "blocked"
+    assert p["steps"] == []
+    assert p["constraint_pieces"] == []

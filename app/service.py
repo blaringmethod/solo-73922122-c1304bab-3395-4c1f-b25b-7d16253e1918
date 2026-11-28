@@ -11,7 +11,6 @@ from .artwork import (
     first_key,
     parse_artwork,
     scalar_key,
-    unwrap_body,
 )
 from .planner import optimize_plan
 from .status import all_piece_statuses, current_blockers

@@ -120,7 +120,13 @@ def get_current_artwork_id() -> str | None:
 # 图稿
 # --------------------------------------------------------------------------- #
 
-def save_artwork(artwork_id: str, name: str, payload: dict[str, Any]) -> None:
+def save_artwork(
+    artwork_id: str,
+    name: str,
+    payload: dict[str, Any],
+    *,
+    set_current: bool = True,
+) -> None:
     with _lock, _connect() as conn:
         conn.execute(
             "INSERT INTO artworks(id,name,payload,created_at) VALUES(?,?,?,?) "
@@ -134,7 +140,8 @@ def save_artwork(artwork_id: str, name: str, payload: dict[str, Any]) -> None:
         conn.execute("DELETE FROM tip_state WHERE artwork_id=?", (artwork_id,))
         conn.execute("DELETE FROM blocks WHERE artwork_id=?", (artwork_id,))
         conn.commit()
-    set_current_artwork(artwork_id)
+    if set_current:
+        set_current_artwork(artwork_id)
 
 
 def load_artwork_payload(artwork_id: str) -> dict[str, Any] | None:
